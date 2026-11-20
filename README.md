@@ -6,7 +6,7 @@ O atalho **GT Advance 3: Pro Concept Racing (GBA)** executa a tradução nativa 
 
 A superfície de corrida tem 1920×1080 pixels. O renderizador lê a transformação da pista em cada linha do GBA, interpola a projeção entre linhas e consulta o mapa de texturas para cada pixel de saída da pista. A pista, a paisagem e os sprites ganham espaço à esquerda e à direita. Os carros, letras e desenhos usam a arte original. Os menus distribuem o espaço adicional no fundo e mantêm as proporções dos elementos.
 
-O velocímetro usa os algarismos do painel original e multiplica a velocidade em mph por 1,609344, com arredondamento para o inteiro mais próximo. No mesmo quadro de teste, 38 mph passaram a 61 km/h.
+O velocímetro apresenta km/h dentro do conta-giros. Ele converte a velocidade em mph pelo fator 1,609344, arredonda para o inteiro mais próximo e desenha os algarismos com os sprites e a paleta do cartucho. A unidade aparece na camada original do painel, com a pista visível entre as letras. No replay de teste, o quadro 2.830 passa de 38 mph para 61 km/h. No quadro 3.040, o painel exibe 100 km/h.
 
 No painel interno, a janela e a saída do renderizador mediram 1920×1080. A sessão de corrida apresentou 59,9 quadros por segundo em uma amostra de 15 segundos. O atalho também pede 1920×1080 à Steam para a saída externa. O teste de hardware foi feito no painel interno.
 

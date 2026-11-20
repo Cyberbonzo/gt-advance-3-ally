@@ -1,9 +1,9 @@
 diff --git a/crates/gba-core/src/gt_ppu.rs b/crates/gba-core/src/gt_ppu.rs
 new file mode 100644
-index 0000000..4fab55a
+index 0000000..f41522c
 --- /dev/null
 +++ b/crates/gba-core/src/gt_ppu.rs
-@@ -0,0 +1,720 @@
+@@ -0,0 +1,801 @@
 +//! Scanline PPU renderer (hardware reference, "LCD Video Controller").
 +//!
 +//! Renders one visible scanline at HBlank into the RGB555 framebuffer:
@@ -19,7 +19,7 @@ index 0000000..4fab55a
 +//! - backdrop (palette entry 0).
 +//!
 +//! Mosaic is not yet implemented. Mid-scanline raster effects are out of
-+//! scope by design (scanline granularity; see docs/architecture.md §6).
++//! scope by design (scanline granularity; see docs/architecture.md Â§6).
 +
 +use crate::mem::MemMap;
 +const VISIBLE_WIDTH: usize = 288;
@@ -49,6 +49,74 @@ index 0000000..4fab55a
 +fn pal16(mem: &MemMap, index: usize) -> u16 {
 +    u16::from_le_bytes([mem.palette[index * 2], mem.palette[index * 2 + 1]]) & 0x7FFF
 +}
++
++// The US race HUD stores its speed as up to three OBJ digits and its unit in BG1.
++fn speed_place(a0: u16, a1: u16, a2: u16) -> Option<usize> {
++    if a0 != 0x808f || !(0xe3e6..=0xe3f8).contains(&a2) || a2 & 1 != 0 {
++        return None;
++    }
++    match a1 { 168 => Some(0), 161 => Some(1), 154 => Some(2), _ => None }
++}
++
++fn race_kmh(mem: &MemMap) -> Option<usize> {
++    let mut mph = 0;
++    let mut units = false;
++    for obj in mem.oam.chunks_exact(8) {
++        let word = |i| u16::from_le_bytes([obj[i], obj[i+1]]);
++        let tile = word(4);
++        if let Some(place) = speed_place(word(0), word(2), tile) {
++            units |= place == 0;
++            mph += ((tile - 0xe3e6) / 2) as usize * [1, 10, 100][place];
++        }
++    }
++    units.then_some(((mph * 1_609_344 + 500_000) / 1_000_000).min(999))
++}
++
++fn draw_speed_digits(mem: &MemMap, line: usize, kmh: usize, out: &mut [ObjPixel; VISIBLE_WIDTH]) {
++    let row = line - 143;
++    // The three positions overlap by a pixel. Blend in original OAM priority order.
++    for (place, divisor) in [1, 10, 100].into_iter().enumerate() {
++        if divisor > 1 && kmh < divisor { break; }
++        let digit = kmh / divisor % 10;
++        let offset = 0x10000 + (0x3e6 + 2 * digit) * 32 + row * 4;
++        for x in 0..8 {
++            let ink = (mem.vram[offset + x / 2] >> (4 * (x % 2))) & 15;
++            if ink != 0 {
++                out[24 + 168 - 7 * place + x] = ObjPixel {
++                    color: pal16(mem, 256 + 14 * 16 + ink as usize), priority: 0, semi: false
++                };
++            }
++        }
++    }
++}
++
++fn draw_metric_unit(mem: &MemMap, line: usize, bg: &mut Line) {
++    // 4-pixel lowercase letters on the same baseline as the speed. Palette D is the tachometer.
++    const LETTERS: [[u8; 7]; 4] = [
++        [8, 8, 9, 10, 12, 10, 9],
++        [0, 0, 0, 26, 21, 21, 21],
++        [1, 1, 2, 2, 4, 4, 8],
++        [8, 8, 8, 14, 9, 9, 9],
++    ];
++    const GLYPHS: [(i32, i32); 4] = [(177, 4), (182, 5), (188, 4), (193, 4)];
++    let stroke = |x: i32, y: i32| {
++        if !(148..155).contains(&y) { return false; }
++        GLYPHS.iter().enumerate().any(|(i, &(start, width))| {
++            (start..start + width).contains(&x)
++                && LETTERS[i][(y-148) as usize] & (1 << (width-1-(x-start))) != 0
++        })
++    };
++    let y = line as i32;
++    for x in 175..=197 {
++        let edge = (147 + (199-x).max(0)).min(155);
++        let pen = if stroke(x, y) { if y < 151 { 15 } else { 14 } }
++            else if stroke(x-1,y) || stroke(x+1,y) || stroke(x,y-1) || stroke(x,y+1) { 1 }
++            else if stroke(x-1,y-1) { 8 }
++            else if y == edge { 1 } else if y > edge { 11 } else { 0 };
++        bg[(24+x) as usize] = if pen == 0 { TRANSPARENT } else { pal16(mem, 13*16+pen) };
++    }
++}
++
 +
 +pub fn render_scanline(mem: &mut MemMap, line: usize) {
 +    let dispcnt = io16(mem, 0x00);
@@ -126,12 +194,21 @@ index 0000000..4fab55a
 +        bg_lines[1][..24].fill(TRANSPARENT);
 +        bg_lines[1][264..].fill(TRANSPARENT);
 +    }
++    let speed = if mode == 1 && dispcnt & 0x1200 == 0x1200 && (143..159).contains(&line) {
++        race_kmh(mem)
++    } else { None };
++    if speed.is_some() && (146..158).contains(&line) {
++        draw_metric_unit(mem, line, &mut bg_lines[1]);
++    }
 +    // Sprites.
 +    let mut obj_line = [OBJ_EMPTY; VISIBLE_WIDTH];
 +    let mut obj_window = [false; VISIBLE_WIDTH];
 +    let mut line_has_semi = false;
 +    if dispcnt & 0x1000 != 0 {
-+        line_has_semi = render_sprites(mem, dispcnt, line, &mut obj_line, &mut obj_window);
++        line_has_semi = render_sprites(mem, dispcnt, line, &mut obj_line, &mut obj_window, speed.is_some());
++        if let Some(kmh) = speed {
++            draw_speed_digits(mem, line, kmh, &mut obj_line);
++        }
 +    }
 +
 +    // Step affine accumulators for the next line (PB/PD).
@@ -363,6 +440,7 @@ index 0000000..4fab55a
 +    line: usize,
 +    out: &mut [ObjPixel; VISIBLE_WIDTH],
 +    window: &mut [bool; VISIBLE_WIDTH],
++    replace_speed: bool,
 +) -> bool {
 +    let mut any_semi = false;
 +    let one_dim = dispcnt & 0x40 != 0;
@@ -374,6 +452,9 @@ index 0000000..4fab55a
 +        let a1 = u16::from_le_bytes([mem.oam[i * 8 + 2], mem.oam[i * 8 + 3]]);
 +        let a2 = u16::from_le_bytes([mem.oam[i * 8 + 4], mem.oam[i * 8 + 5]]);
 +
++        if replace_speed && speed_place(a0, a1, a2).is_some() {
++            continue;
++        }
 +        let affine = a0 & 0x100 != 0;
 +        if !affine && a0 & 0x200 != 0 {
 +            continue; // disabled
@@ -557,7 +638,7 @@ index 0000000..4fab55a
 +    let row = line * VISIBLE_WIDTH;
 +
 +    // Fast path: no color effects and no semi-transparent sprite pixels
-+    // on this line, so the second-layer search is dead code — the top
++    // on this line, so the second-layer search is dead code â€” the top
 +    // layer alone decides each pixel: the first opaque BG in priority
 +    // order whose window control bit allows it, beaten by the sprite
 +    // when its priority is <= that BG's (sprites rank above BGs of
@@ -680,7 +761,7 @@ index 0000000..4fab55a
 +// (+8 >> 4; the darken subtrahend rounds half-down, +7, so the result
 +// still rounds half-up), and green passes through a 6-bit lane (the
 +// real hardware LSB of that lane is PRAM bit 15, which we mask at
-+// palette fetch — see pal16).
++// palette fetch â€” see pal16).
 +
 +fn alpha_blend(a: u16, b: u16, eva: u32, evb: u32) -> u16 {
 +    let (ar, ag, ab) = split6(a);

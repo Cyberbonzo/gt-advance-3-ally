@@ -8,9 +8,87 @@ enum { W=1920, H=1080, NATIVE_H=160, WIDE=288 };
 static uint32_t rgb[32768];
 static int gx[W];
 static int initialized;
-unsigned gt_render_frame(const uint8_t *v,const uint8_t *oam,const uint8_t *palette,const uint8_t *io,
+/* Reproject each 64x64 half of an opponent from the original texture. */
+static uint16_t read16(const uint8_t *p) {
+    return (uint16_t)(p[0] | ((unsigned)p[1] << 8));
+}
+
+static void draw_rivals(uint32_t *out, const uint32_t *surface, const uint8_t *oam,
+                        const uint8_t *tiles, const uint8_t *palette, const uint8_t *ids) {
+    const double scale = H / 160.0, left = W * .5 - 120.0 * scale;
+    for (int i = 127; i >= 0; --i) {
+        if (!ids[i]) continue;
+        const uint8_t *obj = oam + i * 8;
+        unsigned y = obj[0], attr1 = read16(obj+2), attr2 = read16(obj+4);
+        const uint8_t *matrix = oam + 32*((attr1 >> 9) & 31);
+        double pa = (int16_t)read16(matrix+6) / 256.0;
+        double pd = (int16_t)read16(matrix+30) / 256.0;
+        int pos_x = attr1 & 511, pos_y = y >= 160 ? (int)y-256 : (int)y;
+        if (pos_x >= 264) pos_x -= 512;
+        double cx = pos_x + 32.0, cy = pos_y + 32.0;
+        double rx = fmin(32., 32.5/fabs(pa)), ry = fmin(32., 32.5/pd);
+        int x0 = (int)fmax(0., floor(left + scale*(cx-rx)));
+        int x1 = (int)fmin(W, ceil(left + scale*(cx+rx)));
+        int y0 = (int)fmax(0., floor(scale*(cy-ry)));
+        int y1 = (int)fmin(H, ceil(scale*(cy+ry)));
+        if (x0 >= x1 || y0 >= y1) continue;
+        const uint8_t *base = tiles + 32*(attr2 & 1023);
+        uint32_t colors[16] = {0};
+        for (unsigned j=1; j<16; j++) {
+            colors[j] = rgb[read16(palette + 2*(16*(attr2>>12)+j)) & 32767];
+        }
+        // A transparent guard texel allows filtering the silhouette without a dark fringe.
+        uint32_t image[66][66] = {{0}};
+        for (int ty=0; ty<64; ty++) {
+            for (int tx=0; tx<64; tx++) {
+                int tile = (ty/8)*8 + tx/8;
+                unsigned pair = base[tile*32 + 4*(ty%8) + (tx%8)/2];
+                image[ty+1][tx+1] = colors[(pair >> (4*(tx%2))) & 15];
+            }
+        }
+        int columns[W], fractions[W];
+        for (int x=x0; x<x1; x++) {
+            double u = ((x+.5-left)/scale-cx)*pa + 32.5;
+            int col = (int)floor(u);
+            columns[x] = col < 0 || col >= 65 ? -1 : col;
+            fractions[x] = (int)((u-col)*256);
+        }
+        for (int yout=y0; yout<y1; yout++) {
+            double v = ((yout+.5)/scale-cy)*pd + 32.5;
+            int row = (int)floor(v);
+            if (row<0 || row>=65) continue;
+            int fy = (int)((v-row)*256);
+            const uint32_t *layer = surface + WIDE*((2*yout+1)*160/(2*H));
+            uint32_t *dst = out + W*yout;
+            for (int x=x0; x<x1; x++) {
+                int col=columns[x];
+                if (col < 0 || (int)(layer[gx[x]] >> 16) <= i) continue;
+                int fx=fractions[x];
+                int weights[4]={(256-fx)*(256-fy), fx*(256-fy), (256-fx)*fy, fx*fy};
+                uint32_t texels[4]={image[row][col],image[row][col+1],image[row+1][col],image[row+1][col+1]};
+                int alpha=0, red=0, green=0, blue=0;
+                for (int s=0; s<4; s++) {
+                    uint32_t t=texels[s];
+                    if (!t) continue;
+                    int w=weights[s];
+                    alpha+=w; red+=w*(t&255); green+=w*((t>>8)&255); blue+=w*((t>>16)&255);
+                }
+                if (!alpha) continue;
+                uint32_t back=dst[x]; int remain=65536-alpha;
+                red=(red+remain*(back&255)+32768)>>16;
+                green=(green+remain*((back>>8)&255)+32768)>>16;
+                blue=(blue+remain*((back>>16)&255)+32768)>>16;
+                dst[x]=0xff000000u | (uint32_t)(red | green<<8 | blue<<16);
+            }
+        }
+    }
+}
+
+
+unsigned gt_render_frame_v2(const uint8_t *v,const uint8_t *oam,const uint8_t *palette,const uint8_t *io,
     const uint16_t *backdrop,uint32_t mode,uint32_t *out,const uint16_t *wide,
-    const int32_t rows[160][6],const uint16_t palettes[160][256]) {
+    const int32_t rows[160][6],const uint16_t palettes[160][256], const uint32_t *surface,
+    const uint8_t *rival_oam, const uint8_t *tiles_obj, const uint8_t *palette_obj, const uint8_t *ids) {
     (void)oam;(void)io;(void)backdrop;(void)palette;
     if((mode&7)!=1) return 0;
     if(!initialized){
@@ -20,6 +98,13 @@ unsigned gt_render_frame(const uint8_t *v,const uint8_t *oam,const uint8_t *pale
         initialized=1;
     }
     static unsigned frame;
+    uint16_t base[WIDE*NATIVE_H];
+    int have_rivals=0;
+    for(int i=0;i<128;i++) have_rivals |= ids[i];
+    if(have_rivals) {
+        for(int p=0;p<WIDE*NATIVE_H;p++) base[p]=(surface[p]>>16) ? (uint16_t)surface[p] : wide[p];
+        wide=base;
+    }
     int detailed=0;
     for(int y=0;y<H;y++){
         const double py=(y+.5)*160.0/H;
@@ -61,6 +146,7 @@ unsigned gt_render_frame(const uint8_t *v,const uint8_t *oam,const uint8_t *pale
         }
         detailed++;
     }
+    if(have_rivals) draw_rivals(out,surface,rival_oam,tiles_obj,palette_obj,ids);
     ++frame;
     if(frame%180==1 && getenv("GT_ADVANCE_VIDEO_LOG"))
         fprintf(stderr,"GT frame %u: road rows %d/1080\n",frame,detailed);
